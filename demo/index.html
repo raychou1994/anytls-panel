@@ -1,0 +1,27 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AnyTLS · 控制台演示</title><link rel="stylesheet" href="ui.css"><script src="qrcode.js" defer></script><script src="demo.js" defer></script><script src="ui.js" defer></script></head>
+<body>
+<section id="login" hidden><form id="auth" class="card"><b class="mark">A</b><h1>AnyTLS 控制台</h1><p>本地演示，无需管理密钥</p><button class="primary">重新进入演示</button></form></section>
+<div id="shell" hidden>
+<aside><strong><b class="mark">A</b> AnyTLS</strong><nav><button data-page="overview">节点概览</button><button data-page="users">用户管理</button><button data-page="network">网络设置</button><button data-page="system">系统维护</button></nav><button id="logout">退出演示</button></aside>
+<main><header><div><small id="tag">演示模式 · 未连接 VPS</small><h1 id="title">节点概览</h1></div><div id="demoTools"><button id="refresh">刷新</button><button id="reset">重置演示</button></div></header>
+<button id="resume" hidden data-op="resume">恢复已移除的节点</button><div id="notice" hidden></div>
+<section id="setup" hidden class="card"><h2>连接第一台节点</h2><p>演示仅使用示例数据，无需提供真实邮箱或服务器信息。</p>
+<form id="create" class="grid"><label>公网 IPv4、IPv6 或域名<input name="host" value="node.example.com" required></label><label>节点端口<input name="port" type="number" min="1" max="65535" required value="443"></label><label>首位用户<input name="name" pattern="[a-zA-Z0-9_-]{1,32}" required value="Ray"></label><label>证书通知邮箱<input value="demo@example.com" name="email" type="email" required></label>
+<label class="wide"><input type="checkbox" name="dual" checked> 同时监听 IPv4 和 IPv6（需要系统支持双栈）</label>
+<label class="wide"><input name="agree" type="checkbox" required> 模拟接受 <a href="https://letsencrypt.org/repository/" target="_blank" rel="noreferrer">Let's Encrypt 订户协议</a>，同意证书标识公开</label>
+<button class="primary">申请证书并启动</button></form></section>
+<section id="overview" hidden>
+<article class="hero"><small id="badge"></small><h2 id="host"></h2><span id="summary"></span>
+<svg viewBox="0 0 240 126" aria-hidden="true"><g stroke="currentColor" fill="none"><circle cx="126" cy="63" r="57"/><ellipse cx="126" cy="63" rx="32" ry="57"/><ellipse cx="126" cy="63" rx="57" ry="26"/><path d="M69 63H183 M126 6V120"/><ellipse cx="126" cy="63" rx="112" ry="20" transform="rotate(-19 126 63)" stroke="#71ebc5"/></g><circle cx="38" cy="106" r="5" fill="#8affcf"/><circle cx="203" cy="23" r="4" fill="#8affcf"/></svg></article>
+<div id="metrics"></div>
+<div class="card"><h2>证书与续期</h2><p id="cert"></p><p>启动约 1 分钟后检查，此后每 12 小时检查一次。续签成功后自动加载新证书。</p><div class="actions"><button data-op="test">测试续期</button><button data-op="renew">模拟签发新证书</button><button data-op="restart">重启节点</button></div></div>
+</section>
+<section id="users" hidden><div class="card"><h2>访问账户</h2><p>每个用户拥有独立密码。变更用户会短暂重启节点。</p><form id="add" class="actions"><input name="name" placeholder="英文字母、数字、_ 或 -" pattern="[a-zA-Z0-9_-]{1,32}" required><button class="primary">＋ 添加用户</button></form><div id="rows"></div></div></section>
+<section id="network" hidden><form id="net" class="card"><h2>入站与出站</h2><p>同一端口可同时监听两种地址。证书仅匹配申请时的地址或域名。</p>
+<label><input name="dual" type="checkbox"> 开启双栈入站</label><label>目标域名解析策略<select name="strategy"><option value="prefer_ipv4">优先 IPv4</option><option value="prefer_ipv6">优先 IPv6</option><option value="ipv4_only">仅解析 IPv4</option><option value="ipv6_only">仅解析 IPv6</option></select></label>
+<p>只影响节点解析的域名。直传 IP 的请求不受此偏好控制。</p><label><input type="checkbox" name="doh"> 服务器使用 Google DoH（8.8.8.8）</label><p>关闭时使用系统解析。需具备 IPv4 出站，开启后不回退到系统 DNS。</p><button class="primary">保存并重启</button></form></section>
+<section id="system" hidden><div class="card"><h2>主机与容器</h2><p id="info"></p><p>这里的操作只改变演示数据。切换拥塞控制后，返回概览查看效果。</p><div class="actions"><button data-op="bbr">开启 BBR</button><button data-op="restore">恢复拥塞控制</button><button data-op="upgrade">升级镜像</button><button class="red" data-op="remove">移除服务</button></div></div></section>
+<div class="card" id="activity"><h2>运行日志</h2><pre id="logs"></pre></div>
+</main></div>
+<dialog id="qr"><button id="close">关闭</button><h2 id="who"></h2><img id="image" alt="节点二维码"><p>这是演示链接，仅供试用，无法连接真实节点。</p><input readonly id="url"><button id="copy" class="primary">复制链接</button></dialog>
+<div id="toast" hidden></div><dialog id="confirm"><small>仅影响演示数据</small><h2 id="question"></h2><form method="dialog"><button value="cancel">取消</button><button class="primary" value="ok">确认</button></form></dialog></body></html>
