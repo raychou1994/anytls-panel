@@ -127,12 +127,147 @@ def cert(m,op):
         cmd+=['--no-random-sleep-on-renew']
         if op=='test': cmd+=['--dry-run']
     capture(cmd,600)
+# The public listener terminates TLS and only relays to a private WSGI socket.
+# The local HTTP service always has its own listener, origin and cookie.
+import asyncio
+from waitress import create_server
+access_file=base/'access.json'
+public_auth=deque(maxlen=10)
+public_sessions={}
+public_url=''
+public_error=''
+public_server=None
+public_clients=set()
+public_loop=asyncio.new_event_loop()
+public_context=None
+public_socket=None
+public_thread=None
+
+def access_settings():
+    return read(access_file) if access_file.exists() else {'enabled':False,'port':8443}
+
+def tls_context():
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(live/'fullchain.pem',live/'privkey.pem')
+    return ctx
+
+async def forward(reader,writer):
+    while True:
+        data=await asyncio.wait_for(reader.read(32768),45)
+        if not data: return
+        writer.write(data)
+        await asyncio.wait_for(writer.drain(),15)
+
+async def relay(reader,writer):
+    if not public_url or len(public_clients)>=64:
+        writer.close()
+        return
+    public_clients.add(writer)
+    tasks=[]
+    upstream=None
+    try:
+        peer,upstream=await asyncio.wait_for(asyncio.open_unix_connection(public_socket),4)
+        tasks=[asyncio.create_task(forward(reader,upstream)),asyncio.create_task(forward(peer,writer))]
+        await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+    except (OSError,asyncio.TimeoutError):
+        pass
+    finally:
+        for task in tasks: task.cancel()
+        if tasks: await asyncio.gather(*tasks,return_exceptions=True)
+        if upstream: upstream.close()
+        writer.close()
+        public_clients.discard(writer)
+
+async def close_public():
+    global public_server
+    if public_server:
+        public_server.close()
+        # Waiting here would also wait for the HTTPS disable request itself.
+        public_server=None
+    # Let the disable response finish before dropping existing keep-alive connections.
+    for client in list(public_clients):
+        public_loop.call_later(1,client.close)
+
+async def open_public(m,port,ctx):
+    global public_server
+    v6=':' in m['host'] or (checkhost(m['host'])=='dns' and socket.has_dualstack_ipv6())
+    sock=socket.create_server(('::' if v6 else '0.0.0.0',port),
+        family=socket.AF_INET6 if v6 else socket.AF_INET,
+        dualstack_ipv6=v6 and ':' not in m['host'])
+    try:
+        public_server=await asyncio.start_server(relay,sock=sock,ssl=ctx,ssl_handshake_timeout=6)
+    except BaseException:
+        sock.close()
+        raise
+
+def run_listener(coro):
+    future=asyncio.run_coroutine_threadsafe(coro,public_loop)
+    try: future.result(timeout=8)
+    except Exception:
+        future.cancel()
+        raise
+
+def public_backend():
+    global public_socket,public_thread
+    if public_thread is not None and public_thread.is_alive(): return
+    public_socket=str(Path(tempfile.mkdtemp(prefix='panel-'))/'https.sock')
+    backend=create_server(app,unix_socket=public_socket,unix_socket_perms='600',
+        url_scheme='https',threads=4,max_request_body_size=8192,channel_timeout=45)
+    public_thread=threading.Thread(target=backend.run,daemon=True)
+    public_thread.start()
+    if not public_loop.is_running():
+        threading.Thread(target=public_loop.run_forever,daemon=True).start()
+
+def set_public(enabled,port,persist=True):
+    global public_url,public_context,public_error
+    m=state()
+    require(type(enabled) is bool and type(port) is int,'请指定开关和端口')
+    require(1024<=port<=65535 and port not in (8787,m.get('port')),'端口须为 1024–65535，不能与节点或 8787 冲突')
+    if enabled:
+        require(not public_url,'请先关闭现有入口')
+        require(m.get('ready') and running(),'请先启动节点')
+        probe(m)
+        public_backend()
+        public_context=tls_context()
+        # Swap to a renewed certificate on the next TLS handshake, including IP clients without SNI.
+        ctx=tls_context()
+        def select_context(conn,name,default):
+            conn.context=public_context
+        ctx.sni_callback=select_context
+        run_listener(open_public(m,port,ctx))
+        h=m['host']
+        if ':' in h: h='['+str(ipaddress.ip_address(h))+']'
+        public_url=f'https://{h}:{port}'
+    else:
+        public_url=''
+        public_sessions.clear()
+        if public_server: run_listener(close_public())
+    if persist:
+        try: write(access_file,dump(dict(enabled=enabled,port=port)))
+        except OSError:
+            if enabled:
+                public_url=''
+                run_listener(close_public())
+            raise
+    public_error=''
+    log('公网 HTTPS 已开启' if enabled else '公网 HTTPS 已关闭')
+
+def restore_public():
+    global public_error
+    try:
+        settings=access_settings()
+        if settings['enabled']: set_public(True,settings['port'],False)
+    except Exception as e:
+        public_error='公网入口未启动，请从本地检查端口和证书。'+str(e)
+        log(public_error)
+
 def schedule(op,m):
     global job,last
     job=op
     last=''
     def worker():
-        global job,last
+        global job,last,public_context
         try:
             if op=='issue':
                 if m['dual']:
@@ -152,6 +287,7 @@ def schedule(op,m):
                     with lock:
                         try: probe(m)
                         except (ValueError,OSError): start(m)
+                        if public_url: public_context=tls_context()
             last={'issue':'节点已上线','renew':'续期检查完成','test':'模拟续期通过'}[op]
         except Exception as e: last='失败 · '+str(e)
         finally:
@@ -160,6 +296,7 @@ def schedule(op,m):
                 job=''
     threading.Thread(target=worker,daemon=True).start()
 def watch():
+    restore=True
     due=time.monotonic()+60
     while not stop.is_set():
         try:
@@ -170,6 +307,9 @@ def watch():
                         due=time.monotonic()+43200
                         schedule('renew',m)
                     elif not running(): start(m)
+                    if restore and running():
+                        restore=False
+                        restore_public()
         except Exception as e: log(e)
         stop.wait(10)
 def hostop(op):
@@ -188,7 +328,7 @@ def status():
     if ready and running():
         try: tls=probe(m)
         except Exception: pass
-    return dict(ready=ready,host=m.get('host',''),port=m.get('port'),dual=m.get('dual'),doh=m.get('doh',False),strategy=m.get('strategy'),
+    return dict(public_url=public_url,access=access_settings(),public_error=public_error,ready=ready,host=m.get('host',''),port=m.get('port'),dual=m.get('dual'),doh=m.get('doh',False),strategy=m.get('strategy'),
         users=[u['name'] for u in m.get('users',[])],tls=tls,running=running(),version=VERSION,
         arch=platform.machine(),bridge=bridge.is_socket(),job=job,last=last,logs=list(logs.copy()),
         tcp=Path('/proc/sys/net/ipv4/tcp_congestion_control').read_text().strip())
@@ -199,8 +339,10 @@ def headers(r):
 @app.before_request
 def guard():
     requirehost=re.fullmatch(r'(localhost|127\.0\.0\.1)(:\d+)?',request.host)
-    if not requirehost: abort(403)
-    if request.method=='POST' and (request.headers.get('Origin')!='http://'+request.host or request.headers.get('X-Panel')!='1' or not request.is_json): abort(403)
+    if request.is_secure:
+        if not public_url or 'https://'+request.host!=public_url: abort(403)
+    elif not requirehost: abort(403)
+    if request.method=='POST' and (request.headers.get('Origin')!=request.scheme+'://'+request.host or request.headers.get('X-Panel')!='1' or not request.is_json): abort(403)
 @app.get('/')
 def index(): return send_file('index.html')
 @app.get('/<file>')
@@ -214,24 +356,29 @@ def api(op):
             data=request.get_json()
             require(type(data)==dict,'无效参数')
             now=time.monotonic()
-            token=request.cookies.get('node_sid','')
+            remote=request.is_secure
+            if remote and (not public_url or 'https://'+request.host!=public_url): abort(403)
+            jar=public_sessions if remote else sessions
+            attempts=public_auth if remote else fails
+            cookie='__Host-anytls' if remote else 'node_sid'
+            token=request.cookies.get(cookie,'')
             if op=='login':
-                if len(fails)>=10 and now-fails[0]<60: return jsonify(error='请稍后再试'),429
+                if len(attempts)>=10 and now-attempts[0]<60: return jsonify(error='请稍后再试'),429
                 digest=hashlib.sha256(str(data.get('password','')).encode()).hexdigest()
                 if not hmac.compare_digest(digest,Path(os.getenv('ADMIN_HASH','/run/admin.sha256')).read_text().strip()):
-                    fails.append(now)
+                    attempts.append(now)
                     return jsonify(error='管理密钥错误'),401
-                fails.clear()
-                sessions.clear()
+                attempts.clear()
+                jar.clear()
                 token=secrets.token_urlsafe(32)
-                sessions[token]=now+3600
+                jar[token]=now+3600
                 r=jsonify(ok=True)
-                r.set_cookie('node_sid',token,httponly=True,samesite='Strict',max_age=3600)
+                r.set_cookie(cookie,token,secure=remote,httponly=True,samesite='Strict',max_age=3600)
                 return r
-            if sessions.get(token,0)<=now: return jsonify(error='请登录'),401
+            if jar.get(token,0)<=now: return jsonify(error='请登录'),401
             if op=='logout':
-                sessions.pop(token,None)
-                r=jsonify(ok=True);r.delete_cookie('node_sid');return r
+                jar.pop(token,None)
+                r=jsonify(ok=True);r.delete_cookie(cookie,secure=remote,httponly=True,samesite='Strict');return r
             if op=='status': return jsonify(status())
             m=state()
             if op=='share':
@@ -241,6 +388,15 @@ def api(op):
                 buf=io.BytesIO()
                 qrcode.make(url).save(buf,format='PNG')
                 return jsonify(url=url,image=base64.b64encode(buf.getvalue()).decode())
+            if op=='access':
+                require(data.get('confirm')=='access','缺少确认')
+                enabled=data.get('enabled')
+                if enabled is False:
+                    set_public(False,access_settings()['port'])
+                else:
+                    require(not job,'已有任务运行中')
+                    set_public(enabled,data.get('port'))
+                return jsonify(ok=True,message='公网 HTTPS 已开启' if enabled else '公网 HTTPS 已关闭')
             require(not job,'已有任务运行中')
             if op=='issue':
                 require(not m.get('ready') and data.get('agree') is True,'请阅读并接受订户协议')

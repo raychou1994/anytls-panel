@@ -23,6 +23,13 @@ function draw(){
  $('info').textContent=s.version+'  /  '+s.arch+'  /  TCP '+s.tcp+'  /  主机接口'+(s.bridge?'已连接':'未启用');
  document.querySelectorAll('main button:not(#refresh)').forEach(b=>b.disabled=!!s.job||(!s.bridge&&b.closest('#system')!==null));
  if(!s.ready)return;
+ const access=s.access;
+ $('allow').setAttribute('aria-checked',String(access.enabled));
+ $('allow').disabled=waitingAccess||(!access.enabled&&!!s.job);
+ $('webport').disabled=access.enabled||waitingAccess;
+ if(!portEdited||access.enabled)$('webport').value=access.port;
+ $('entry').textContent=s.public_error|| (s.public_url?'外网已开启 · '+s.public_url:'外网已关闭 · 仅本机和 SSH 隧道可访问');
+
  $('badge').textContent=s.tls?'●  TLS 验证通过':s.running?'◌  TLS 待检查':'○  节点离线';
  $('host').textContent=s.host;$('summary').textContent='AnyTLS　/　TCP '+s.port+'　/　'+(s.dual?'双栈监听':'IPv4 监听');
  const metrics=$('metrics');metrics.replaceChildren();
@@ -61,6 +68,29 @@ async function action(op,data={}){
   if(op!=='login')toast(d.message||'操作已提交')
  }catch(e){toast(e.message)}finally{waiting=false}
 }
+let portEdited=false,waitingAccess=false,disconnected=false;
+$('webport').oninput=()=>portEdited=true;
+$('allow').onclick=async()=>{
+ if(waitingAccess||waiting)return;
+ const enabled=!state.access.enabled;
+ if(enabled&&!$('webport').reportValidity())return;
+ const port=enabled?Number($('webport').value):state.access.port;
+ const warning=enabled?'确认允许通过 HTTPS 端口 '+port+' 从外网访问面板？请先确保管理密钥安全，并限制来源 IP。':'确认关闭外网入口？所有外网会话都会失效，重新开启需通过本地入口。';
+ if(!confirm(warning))return;
+ waitingAccess=true;
+ $('allow').disabled=true;
+ try{
+  const result=await api('access',{enabled,port,confirm:'access'});
+  portEdited=false;
+  if(!enabled&&location.protocol==='https:'){
+   disconnected=true;logout();
+   $('auth').replaceChildren(el('h2','外网入口已关闭'),el('p','请通过 SSH 隧道访问 http://127.0.0.1:8787'));
+   return;
+  }
+  await refresh();toast(result.message)
+ }catch(e){toast(e.message)}
+ finally{waitingAccess=false;if(state.ready&&!disconnected)draw()}
+};
 nav.forEach(b=>b.onclick=()=>{page=b.dataset.page;draw()});
 document.querySelectorAll('[data-op]').forEach(b=>b.onclick=()=>action(b.dataset.op));
 for(const [id,op] of [['auth','login'],['create','issue'],['add','add'],['net','network']]){
@@ -71,4 +101,4 @@ $('refresh').onclick=refresh;$('logout').onclick=()=>action('logout');
 $('close').onclick=()=>$('qr').close();
 $('qr').onclose=()=>{$('image').removeAttribute('src');$('url').value=''};
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('url').value);$('qr').close();toast('链接已复制')}catch{$('url').select()}};
-refresh();setInterval(()=>{if(!document.hidden&&!$('shell').hidden&&!waiting&&!$('qr').open)refresh()},6000)
+refresh();setInterval(()=>{if(!disconnected&&!document.hidden&&!$('shell').hidden&&!waiting&&!$('qr').open)refresh()},6000)
