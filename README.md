@@ -1,115 +1,186 @@
-# AnyTLS 控制台 2.0 · Debian 部署
+# AnyTLS Panel 2.0
 
-适用于 Debian 12、13，amd64 或 arm64，systemd，标准 rootful Docker Engine 与 Docker Compose 插件（支持 up --wait）。源码目录与运行目录分开。推荐在部署前为 VPS 做快照。所有命令均在目标机以 root 执行，SSH 隧道命令在客户端执行。默认仅限本机访问。需要远程访问时，请使用下方的独立 HTTPS 入口。
+在 Debian VPS 上用 Docker Compose 部署 sing-box AnyTLS 节点。中文面板支持管理用户、生成 Shadowrocket 二维码、自动续期证书、配置双栈和切换 BBR。
 
-## 从 GitHub 部署和更新
+**仓库已公开。** 通过 HTTPS 克隆无需登录 GitHub、配置部署密钥或提供令牌。管理面板默认只监听本机，公网 HTTPS 入口需要手动开启。
 
-安装下方依赖、Git 和 Docker Compose 后，在 VPS 使用只读部署密钥克隆私有仓库。请使用 GitHub 仓库页面 Code 下的 SSH 地址。勿将 GitHub 令牌写入脚本或提交到仓库。
+| 当前情况 | 从哪里开始 |
+| --- | --- |
+| 新 VPS，尚未运行节点 | [准备环境](#prepare) → [全新安装](#install) |
+| 已用原版 V1 脚本搭建节点 | [准备环境](#prepare) → [备份和迁移](#migrate) |
+| 已安装 Docker 版 V2 | [更新现有面板](#update) |
+| 只想试用界面 | [本地演示](#demo) |
 
-```bash
-read -rp "GitHub SSH URL > " repo
-git clone "$repo" /root/anytls-panel
-cd /root/anytls-panel
-bash deploy.sh check
-bash deploy.sh
-```
+![AnyTLS 节点概览，使用示例数据](preview-desktop.png)
 
-已有原版 V1 节点时，最后一行换成 `bash deploy.sh migrate`，先按第 2 节备份。已有 V2 安装会按更新处理。后续更新只需运行以下命令。
+[查看手机界面](preview-mobile.png)
 
-```bash
-cd /root/anytls-panel && git pull --ff-only && bash deploy.sh
-```
+<a id="prepare"></a>
+## 1. 准备环境
 
-只部署可信代码。升级期间不要同时操作面板的升级或移除功能。新脚本备份原有程序文件，保留 data、控制接口和密钥，更新后重建容器，检查容器健康及已初始化节点的本机 TLS。失败时尝试恢复源码和旧镜像。源码备份不含运行数据，升级前请单独备份 /opt/anytls-panel。当前更新流程适用于相同目录、数据库格式及 systemd 单元结构。
+支持 Debian 12 / 13、amd64 / arm64、systemd 和标准 rootful Docker Engine。需要支持 `up --wait` 的 Docker Compose 插件。除 SSH 隧道和本地演示外，以下命令均在 VPS 上以 root 执行。
 
-交互演示在 demo 目录。在开发机运行 `python3 -m http.server 8080 --bind 127.0.0.1 --directory demo` 后打开 http://127.0.0.1:8080 。仅使用浏览器本地示例数据，未连接真实节点。
-
-![桌面版](preview-desktop.png)
-
-## 1. 准备
-
-安装 Docker 可参考 [Debian 官方安装步骤](https://docs.docker.com/engine/install/debian/)。确认磁盘可用，有权使用本机网络和内核 TCP 参数，且能连通 Docker Hub、Debian、SagerNet、PyPI 和 Let's Encrypt。
+建议先做 VPS 快照，并确保 SSH 连接不依赖准备迁移的节点。未安装 Docker 时，请先按 [Docker 官方 Debian 指南](https://docs.docker.com/engine/install/debian/) 安装 Docker Engine 和 Compose 插件。
 
 ```bash
 apt-get update
-apt-get install -y git python3 openssl iproute2 procps kmod curl unzip
-docker compose version
+apt-get install -y ca-certificates git python3 openssl iproute2 procps kmod curl util-linux
 docker info
-
+docker compose version
+ss -lntp 'sport = :80 or sport = :443 or sport = :8787 or sport = :8443'
 ```
 
-在服务商安全组和主机防火墙允许 TCP 80 以及节点 TCP 端口（默认 443），双栈分别放行。80 必须可供 Certbot standalone 独占，签发与续期均需要。若已有网站或其他服务占用，先解决冲突。本程序不关闭网站、不自动修改防火墙。面板固定监听 127.0.0.1:8787，无需对外放行。保留原 SSH 端口。
+| TCP 端口 | 用途 | 放行范围 |
+| --- | --- | --- |
+| 80 | Certbot 独立验证，签发和续期时需独占 | 公网可达，续期时仍需可用 |
+| 443 | AnyTLS 节点，端口可自定义 | 节点客户端 |
+| 8787 | 本机管理面板 | 仅 `127.0.0.1`，无需公网放行 |
+| 8443 | 可选的 HTTPS 管理入口，端口可自定义 | 默认关闭，启用前限制为可信来源 |
 
-## 2. 只选一种安装方式
+保留 SSH 端口。脚本不会自动修改主机防火墙或云安全组，双栈需分别检查 IPv4 和 IPv6 规则。迁移时旧节点占用 443 属正常情况；其他服务占用 80 或节点端口时，先处理冲突。
 
-**从原版脚本迁移**。仅适用于原版默认的 /opt/anytls-node，且包含 ready、node.json、config.json 和 acme/live/node。先备份，例如执行下方命令。备份含密码及私钥，请离线加密保管。旧版 anytls 命令不要再使用。
+### 获取源码
+
+首次下载时执行一次。已有源码目录请跳到[更新说明](#update)。
+
+```bash
+git clone https://github.com/raychou1994/anytls-panel.git /root/anytls-panel
+cd /root/anytls-panel && bash deploy.sh check
+```
+
+`check` 检查 Shell、Python 语法和 Compose 配置，已安装 Node.js 时还会检查 JavaScript。它不测试公网连通性或证书签发。检查通过后，以下两种安装方式只选一种。
+
+<a id="install"></a>
+## 2A. 全新安装
+
+```bash
+cd /root/anytls-panel && bash deploy.sh
+```
+
+**保存终端仅显示一次的管理密钥**，随后[打开面板](#login)创建节点。安装程序会配置数据权限、主机管理服务和容器，请使用部署脚本完成初始化。运行目录为 `/opt/anytls-panel`，专用 UID/GID 为 `19787`。
+
+<a id="migrate"></a>
+## 2B. 从 V1 迁移
+
+仅支持原版 `/opt/anytls-node` 目录结构。先确认存在 `ready`、`node.json`、`config.json` 和 `acme/live/node/cert.pem`。备份包含密码及证书私钥，请加密保管，不要上传仓库。
 
 ```bash
 umask 077
-tar -C /opt -czf "/root/anytls-v1-$(date +%Y%m%d-%H%M%S).tgz" anytls-node
-bash manage migrate
+backup="/root/anytls-v1-$(date +%Y%m%d-%H%M%S).tgz"
+tar -C /opt -czf "$backup" anytls-node &&
+tar -tzf "$backup" >/dev/null &&
+cd /root/anytls-panel &&
+bash deploy.sh migrate
 ```
 
-先构建镜像，随后停用旧服务及旧定时器，复制用户、端口、密码和 ACME 目录，默认沿用 IPv4 入站。短暂断线。测试容器健康和本机 TLS，启动阶段命令报错会尝试退回旧服务。旧文件保留。旧版已有 BBR 会沿用。升级后访问私有地址或直连内网的需求不在本版范围内。旧节点地址和密码不变时无需重新扫码。
+脚本先构建镜像，再停用旧节点和续期定时器，复制用户、密码、端口和证书。迁移会短暂断线，默认沿用 IPv4 入站。请保存新面板的管理密钥。原节点地址、端口和密码不变时通常无需重新扫码。
 
-**全新安装**。无旧版数据时执行下方命令。其他来源的节点不自动迁移，请避免同端口运行。
+旧目录保留作回退。迁移成功后请使用新面板管理，避免两个版本同时监听端口或续签证书。
 
-```bash
-bash manage install
-```
+<a id="login"></a>
+## 3. 登录和连接节点
 
-记下终端仅展示一次的随机管理密钥。项目安装目录为 /opt/anytls-panel，脚本使用独立 UID/GID 19787。请勿手动将该身份分配给其他服务。不要直接在解压目录执行 docker compose up，安装程序负责初始化密钥、数据权限和主机接口。
-
-## 3. 打开管理面板
-
-在自己的电脑上执行，替换用户名、主机名和 SSH 端口，保持终端连接。
+在**自己的电脑**上执行，替换用户名、VPS 地址及 SSH 端口，保持终端连接。
 
 ```bash
 ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 -p 22 用户名@VPS地址
 ```
 
-浏览器打开 http://127.0.0.1:8787 。iPhone 使用支持本地端口转发的 SSH 客户端，设置本地 127.0.0.1 端口 8787，远端目标 127.0.0.1 端口 8787，保持隧道在线，再用 Safari 打开同一地址。使用本地入口时，浏览器本地端的 HTTP 由 SSH 隧道保护。本地入口只接受 localhost 和 127.0.0.1，要求同源。登录会使旧会话失效，会话一小时到期。忘记密钥可运行 bash /opt/anytls-panel/manage password，容器会重建并短暂断线。
+浏览器打开 [本地管理面板](http://127.0.0.1:8787)。iPhone 可在支持本地端口转发的 SSH 客户端中，将本地 `127.0.0.1:8787` 转发到远端 `127.0.0.1:8787`，再用 Safari 打开同一地址。
 
-全新安装时在面板填写公网 IP 或域名、节点端口、用户和邮箱，阅读订户协议后提交。IP 证书为短期证书。域名应为直连 A / AAAA 记录。证书标识公开可查。双栈监听需要系统 IPv6 可用且 net.ipv6.bindv6only=0。选择一个地址申请证书，不会自动覆盖另一地址。要从两种网络接入同一证书，使用同时指向该 VPS 的双栈域名。不要关闭客户端证书验证。
+1. 使用管理密钥登录。新安装填写公网 IP 或直连域名、节点端口、首个用户名和邮箱，阅读订户协议后申请证书。迁移用户直接检查节点状态。
+2. 在「节点概览」核对证书有效期，运行一次「模拟续期」。IP 证书有效期较短，需保持容器运行。首次检查约在启动 1 分钟后，此后每 12 小时检查一次，Certbot 判断是否需要续签。
+3. 在「用户管理」显示二维码或复制链接，导入 Shadowrocket，保持证书验证开启。二维码和链接包含用户密码，请勿公开。
+4. 从客户端实际访问网站，可分别核对 [IPv4 出口](https://ipv4.icanhazip.com) 和 [IPv6 出口](https://ipv6.icanhazip.com)。本机 TLS 检查无法代替公网连接测试。
 
 ### 可选的外网 HTTPS 入口
 
-默认关闭，升级后也不会自动开启。节点上线并拥有有效证书后，从 SSH 隧道进入「网络设置」，设置 HTTPS 端口（默认 TCP 8443，可选 1024–65535，避开节点端口、8787 和已占用端口），开启「允许外网访问面板」并确认。开关立即生效，独立于节点重启和双栈设置。请只使用页面显示的 HTTPS 地址。VPS 使用 IPv4 或 IPv6 字面地址时，面板监听对应地址族的所有接口，使用域名时按系统能力监听双栈或 IPv4。面板复用节点证书，续期后自动更新。
+节点已上线且证书有效后，进入 **「网络设置」→「允许外网访问面板」**。先将安全组和防火墙限制为可信来源，再设置端口并确认开启。默认使用 `8443`，范围为 `1024–65535`，不能与节点端口、8787 或其他服务冲突。
 
-**公网入口拥有完整管理权限。** 请预先在安全组和主机防火墙将该端口限制为可信来源，包括 IPv6。脚本不改防火墙，不要对公网开放 8787。外网和本机的登录会话相互独立。关闭后停止监听，并注销外网会话。本机 8787 始终保留。修改 HTTPS 端口前先关闭开关。
+- 使用页面显示的 HTTPS 地址登录，例如 `https://node.example.com:8443`。入口复用节点证书，续签后会加载新证书。
+- 公网入口具有完整管理权限。使用 IP 时监听对应地址族的所有接口；使用域名时按系统能力监听双栈或 IPv4。公网和本机会话独立，登录会话有效期为一小时。
+- 关闭开关会停止外网监听、注销外网会话，并保留本机 SSH 入口。修改端口前先关闭开关。开关状态保存在 `data/access.json`，重启后会尝试恢复。
 
-设置存入 data/access.json。若外网入口故障，请从 SSH 本地入口关闭。紧急情况下在 VPS 上运行以下命令，仅删除公网入口设置并重启容器，节点会短暂断线。
+若无法从面板关闭外网入口，可在 VPS 执行以下命令清除入口设置并重启容器。节点会短暂断线。
 
 ```bash
-cd /opt/anytls-panel && docker compose stop panel && rm -f data/access.json && docker compose start panel
+cd /opt/anytls-panel &&
+docker compose stop panel &&
+rm -f data/access.json &&
+docker compose start panel
 ```
 
-## 4. 日常使用
+### 网络和用户设置
 
-- 节点概览可查看本机 TLS 握手结果、到期时间，执行模拟续期、检查续期和重启。运行时首次约 1 分钟，随后每 12 小时检查一次，Certbot 判断是否到期。容器停止时不续签。新证书与运行中的证书不一致时自动重启。首次安装后执行一次模拟续期。失败请检查 80、防火墙、域名解析和 data/logs。
-- 用户管理可添加用户、删除、重置密码、扫码或复制链接。密码随机生成，删除或重置后旧链接失效。最后一个用户不能删除。二维码仅在本地生成。重启会中断现有连接。
-- 网络设置控制入站监听和域名解析策略，默认优先 IPv4。可切换服务器使用 Google DoH，要求 VPS 可访问 8.8.8.8 的 TCP 443。关闭时使用系统 DNS。客户端 DNS 和 VPS DNS 分别配置。仅解析 IPv6 不会屏蔽已给出 IPv4 地址的请求。私网目的地址通过路由规则拒绝。
-- 系统维护可开启或恢复 BBR、升级镜像、移除服务。BBR 影响整个主机，依赖内核支持。原本已是 BBR 时不会覆盖原设置。面板仅恢复自己记录的旧值。若迁移前已用旧脚本启用 BBR，请保留原来的 sysctl 文件。升级重新构建 sing-box 稳定版及基础镜像，Python 依赖版本固定。构建期间旧容器继续服务，切换时断开，启动或 TLS 验证失败时尝试回退本地 previous 镜像。升级不下载面板新源码。
-- 面板使用 host 网络，容器内应用以非 root 用户运行，保留绑定低端口能力。未挂载 Docker socket。主机 systemd 服务通过只允许 bbr、restore、upgrade、remove 的 Unix 套接字接收指令。仅应给可信管理员访问，普通节点用户只接收自己的链接。安装目录及其父目录须由 root 控制，勿把 control、data 或管理密钥共享给其他人。
-- 日志仅展示最近 100 条内存记录，可能包含目的地址。数据、证书和用户密码保存在主机 data 目录，不要公开。备份请保留权限、软链接和管理密钥摘要。
+- **双栈**需要系统支持 IPv6，且 `net.ipv6.bindv6only=0`。单个 IP 证书只匹配申请时的地址。要通过同一域名接入两种网络，配置指向本机的 A 和 AAAA 记录并申请域名证书。
+- **DNS** 默认优先 IPv4，可启用 Google DoH，需能访问 `8.8.8.8:443`。解析偏好只作用于服务端解析的域名，客户端 DNS 单独配置。节点拒绝访问私网目的地址。
+- **用户管理**支持增删用户和重置密码，至少保留一个用户。变更会短暂重启节点，重置后需重新导入链接。
+- **BBR** 在「系统维护」开启，影响整台主机，依赖内核支持。面板只能恢复自己记录的旧值。若旧版已经启用 BBR，请保留对应的 sysctl 配置。
 
-## 5. 验收与故障处理
+<a id="update"></a>
+## 4. 更新现有面板
+
+**面板内的「升级镜像」只重建镜像，不拉取 GitHub 上的面板代码。** 要获得新功能，请在 VPS 的源码目录更新。升级前单独备份运行目录，避免同时在面板执行升级或移除。
+
+旧版若使用专用 SSH 密钥克隆，仍可继续使用。要改为免登录的 HTTPS 拉取，仅在该目录确实对应本仓库时执行一次。
 
 ```bash
-cd /opt/anytls-panel
-bash manage status
-bash manage verify
-bash manage logs
-journalctl -u anytls-panel-link -u anytls-panel-upgrade -n 60 --no-pager
+cd /root/anytls-panel &&
+git remote set-url origin https://github.com/raychou1994/anytls-panel.git
+```
+
+日常更新执行以下命令。若之前通过 ZIP 安装且没有 Git 工作区，先将仓库克隆到独立的空目录，在新目录中执行 `bash deploy.sh`。脚本会识别已安装的 V2。
+
+```bash
+cd /root/anytls-panel && git pull --ff-only && bash deploy.sh
+```
+
+更新会保留数据和管理密钥，备份旧程序文件，重建容器并检查健康状态及已初始化节点的 TLS。切换期间会短暂断线。切换失败会尝试恢复旧源码和镜像。程序备份不包含用户和证书数据，当前脚本适用于运行目录、数据格式及 systemd 单元结构兼容的版本。
+
+## 5. 运维和恢复
+
+在运行目录 `/opt/anytls-panel` 中执行下列命令。
+
+| 命令 | 作用 |
+| --- | --- |
+| `bash manage status` | 查看容器和主机管理服务状态 |
+| `bash manage verify` | 节点初始化后检查本机 TLS、TCP、用户数和续期配置 |
+| `bash manage logs` | 查看最近的容器日志 |
+| `bash manage password` | 重置管理密钥并重建容器，会短暂断线 |
+| `bash manage restore` | 恢复面板修改前的 TCP 拥塞控制 |
+| `bash manage remove` | 移除容器并停用主机接口，保留数据、镜像和服务文件 |
+| `bash manage up` | 恢复已移除的服务 |
+
+证书失败时检查 TCP 80、DNS 记录和 `data/logs`。主机功能异常时查看以下日志。
+
+```bash
+journalctl -u anytls-panel-link -u anytls-panel-upgrade -u anytls-panel-remove -n 60 --no-pager
 sysctl net.ipv4.tcp_congestion_control
 ```
 
-verify 检查本地 TLS、TCP、用户数和续期配置。手机使用 Shadowrocket 导入后，再分别访问 https://ipv4.icanhazip.com 与 https://ipv6.icanhazip.com 核对实际出口。请另行测试从公网连接、实际应用访问和续签。若选择的节点地址为 IP 且客户端不接受证书，请核对地址和客户端版本。
+**备份与权限。** 源码在 `/root/anytls-panel`，运行文件在 `/opt/anytls-panel`。请用 root 管理运行目录，备份时保留文件权限、软链接及密钥摘要。容器使用宿主机网络，应用以非 root 身份运行，未挂载 Docker socket。主机接口仅接受 BBR、恢复、升级和移除操作。不要公开运行目录、日志、管理密钥或备份。
 
-移除前如需恢复 BBR，先在面板恢复或执行 bash manage restore。面板的移除操作相当于 bash manage remove，移除容器并停用主机接口，保留数据、镜像和 unit 文件。要恢复服务，执行 bash manage up。升级、移除是异步任务，分别查看 journalctl -u anytls-panel-upgrade 或 journalctl -u anytls-panel-remove。若要彻底移除，先确认备份，执行 remove 后删除 /etc/systemd/system/anytls-panel-{link,upgrade,remove}.service，再 systemctl daemon-reload。确认无需恢复后再手动清理项目目录与 local/anytls-panel 镜像。移除不撤销已签发证书。
+**退回原版 V1。** 仅在保留完整 V1 目录和服务文件时使用。旧目录不会自动同步迁移后的用户或证书变更，请先检查证书有效期。
 
-若迁移后想回旧版，先在 /opt/anytls-panel 执行 bash manage remove，再执行 systemctl enable --now anytls-node.service anytls-renew.timer 。原目录为迁移时快照，后续用户变更与新证书不会自动同步回旧版。若旧证书已过期，先在旧版重新续期。切勿同时运行两个续期程序。
+```bash
+cd /opt/anytls-panel &&
+bash manage remove &&
+systemctl enable --now anytls-node.service anytls-renew.timer
+```
 
-## 6. 测试边界
+**彻底移除。** 如需恢复 BBR，先执行 `bash manage restore`。备份后执行 `bash manage remove`，再清理本项目的 `/etc/systemd/system/anytls-panel-{link,upgrade,remove}.service` 并运行 `systemctl daemon-reload`。确认无需恢复后再清理运行目录、源码和本地镜像。移除不会撤销已签发的证书。
 
-已用 Docker Compose 插件校验配置，用 sing-box 1.14.12 校验 16 组配置。使用测试证书和本地 TLS 替身检查浏览器登录、增删用户、二维码、密码重置、出站切换与失败回退。示例截图使用测试数据。实际镜像构建、主机 systemd 与 BBR 变更、V1 实机迁移、真实签发续期、真实 AnyTLS 连接和 Shadowrocket 扫码尚未在 VPS 上验证。
+<a id="demo"></a>
+## 本地演示
+
+在开发机的仓库根目录运行以下命令，然后打开 [演示页面](http://127.0.0.1:8080)。演示仅使用浏览器本地示例数据，不连接 VPS，功能可能与正式版不同。
+
+```bash
+python3 -m http.server 8080 --bind 127.0.0.1 --directory demo
+```
+
+## 验证范围
+
+已校验 Compose 配置和 sing-box 1.14.12 的 16 组配置组合。浏览器交互、用户管理和错误回退使用本地测试服务验证。外网开关已测试 HTTPS 登录、关闭监听及会话失效，测试时用回环连接代替容器内的 Unix 套接字。截图使用示例数据。
+
+镜像构建、systemd、BBR、V1 迁移、真实证书签发和续期、容器内公网入口、AnyTLS 转发及 Shadowrocket 真机连接仍需在目标 VPS 上验证。
