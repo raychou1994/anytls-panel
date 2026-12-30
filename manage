@@ -1,0 +1,121 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+[[ $EUID == 0 ]] || { echo '请用 sudo';exit 1; }
+umask 077
+here="$(cd "$(dirname "$0")" && pwd)"
+root=/opt/anytls-panel
+v1=/opt/anytls-node
+units=/etc/systemd/system
+dc(){ docker compose -f "$root/compose.yaml" "$@"; }
+password(){
+    secret=$(openssl rand -hex 20)
+    printf %s "$secret" |sha256sum|cut -d' ' -f1 >admin.sha256.new
+    chown 19787:19787 admin.sha256.new
+    chmod 400 admin.sha256.new
+    mv admin.sha256.new admin.sha256
+    echo "管理密钥（仅显示一次，请保存） $secret"
+}
+legacy(){
+    test -f "$v1/panel.json" && exit 1
+    test -f "$v1/ready" && test -f "$v1/acme/live/node/cert.pem" || { echo '未找到完整 V1 节点';exit 1; }
+    [[ ! -f data/panel.json && ! -d data/acme ]] || { echo '已有数据，取消导入';exit 1; }
+    systemctl is-active --quiet anytls-renew.service && { echo '续期运行中，请稍后';exit 1; }
+    systemctl disable --now anytls-renew.timer anytls-node.service
+    cp -a "$v1/acme" data/
+    python3 -I - <<'PY'
+import json,pathlib
+d=pathlib.Path('/opt/anytls-node')
+m=json.loads((d/'node.json').read_text())
+m.update(ready=True,users=json.loads((d/'config.json').read_text())['inbounds'][0]['users'],dual=False,strategy='prefer_ipv4')
+pathlib.Path('data/panel.json').write_text(json.dumps(m))
+PY
+    chown -hR 19787:19787 data
+}
+case "${1:-install}" in
+install|migrate)
+    . /etc/os-release
+    [[ "$ID" == debian && "$VERSION_ID" =~ ^(12|13)$ && "$(dpkg --print-architecture)" =~ ^(amd64|arm64)$ ]] || { echo '请使用 Debian 12/13 amd64 或 arm64';exit 1; }
+    docker compose version
+    for cmd in python3 openssl ss sysctl modprobe curl;do command -v "$cmd" >/dev/null || { echo "需要安装 $cmd";exit 1; };done
+    [[ ! -e "$root" ]] || { echo '目录已存在，请勿覆盖。已安装时请使用 manage up';exit 1; }
+    if getent passwd 19787 || getent group 19787;then echo '19787 UID/GID 被占用';exit 1;fi
+    [[ -z "$(ss -Hln 'sport = :8787')" ]] || { echo '8787 被占用';exit 1; }
+    for u in link upgrade remove;do test ! -e "$units/anytls-panel-$u.service" || exit 1;done
+    if [[ "${1:-install}" == migrate ]]; then
+        [[ -f "$v1/ready" && -f "$v1/acme/live/node/cert.pem" && -f "$v1/config.json" && -f "$v1/node.json" ]] || { echo '未检测到 V1 数据';exit 1; }
+    fi
+    docker compose -f "$here/compose.yaml" config -q
+    docker compose -f "$here/compose.yaml" build
+    install -d -m700 "$root"
+    cd "$root"
+    for f in manage compose.yaml .dockerignore Dockerfile sagernet.asc app.py host.py index.html ui.css ui.js README.md;do install -m600 "$here/$f" "$f";done
+    chmod 700 manage
+    install -d -m700 -o 19787 -g 19787 data
+    install -d -m755 control
+    password
+    for u in link upgrade remove;do
+        if [[ "$u" == link ]];then exec_line="/usr/bin/python3 -I $root/host.py";type=simple;restart=on-failure
+        else exec_line="$root/manage $u";type=oneshot;restart=no; fi
+        cat >"$units/anytls-panel-$u.service" <<EOF
+[Unit]
+Description=AnyTLS panel $u
+After=docker.service
+[Service]
+Type=$type
+WorkingDirectory=$root
+ExecStart=$exec_line
+Restart=$restart
+TimeoutStartSec=30min
+[Install]
+WantedBy=multi-user.target
+EOF
+        chmod 644 "$units/anytls-panel-$u.service"
+    done
+    systemctl daemon-reload
+    systemctl enable --now anytls-panel-link
+    if [[ "${1:-install}" == migrate ]];then
+        trap 'dc down || true; systemctl enable --now anytls-node.service anytls-renew.timer' ERR
+        set -E
+        legacy
+    fi
+    dc up -d --wait --wait-timeout 90
+    if [[ "${1:-install}" == migrate ]];then
+        dc exec -T --user 19787:19787 panel python -c 'import app; app.probe(app.state())'
+        trap - ERR
+    fi
+    echo '通过 SSH 隧道打开 http://127.0.0.1:8787'
+    ;;
+*)
+    cd "$root"
+    case "$1" in
+    up) systemctl enable --now anytls-panel-link;dc up -d --wait;;
+    password) password;dc up -d --force-recreate --wait;;
+    logs) dc logs --tail 100;;
+    status) dc ps;systemctl is-active anytls-panel-link;;
+    verify)
+        dc exec -T --user 19787:19787 panel python - <<'PYTEST'
+import app as a
+m=a.state()
+a.require(m.get('ready'),'尚未初始化')
+print(a.VERSION)
+print('TLS',a.probe(m))
+print('TCP',a.Path('/proc/sys/net/ipv4/tcp_congestion_control').read_text().strip())
+print('用户数',len(m['users']))
+print('续期配置存在',(a.base/'acme/renewal/node.conf').exists())
+PYTEST
+        ;;
+    upgrade)
+        sleep 2
+        docker tag local/anytls-panel:current local/anytls-panel:previous
+        dc build --pull --no-cache
+        if ! dc up -d --force-recreate --wait --wait-timeout 100 || ! dc exec -T --user 19787:19787 panel python -c 'import app; m=app.state();m.get("ready") and app.probe(m)';then
+            docker tag local/anytls-panel:previous local/anytls-panel:current
+            dc up -d --force-recreate --wait
+            exit 1
+        fi;;
+    remove) sleep 2;dc down;systemctl disable --now anytls-panel-link;;
+    restore) python3 -I -c 'import runpy;print(runpy.run_path("/opt/anytls-panel/host.py")["tcp"](False))';;
+    *) echo 'install | migrate | status | verify | logs | up | password | upgrade | remove | restore';exit 1;;
+    esac;;
+esac

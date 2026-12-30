@@ -1,0 +1,28 @@
+name: anytls-panel
+services:
+  panel:
+    build: .
+    image: local/anytls-panel:current
+    network_mode: host
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE, SETUID, SETGID, SETPCAP]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    volumes:
+      - ./data:/opt/anytls-node
+      - ./admin.sha256:/run/admin.sha256:ro
+      - ./control:/run/anytls-link:ro
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request;urllib.request.urlopen('http://127.0.0.1:8787/',timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 12s
+    logging:
+      options:
+        max-size: 5m
+        max-file: "3"
